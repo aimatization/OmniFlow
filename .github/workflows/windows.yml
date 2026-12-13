@@ -1,0 +1,19 @@
+name: windows
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@b0681440a3d2ca8b4b6c4ac7d4d0b76c9c29a26e # v6
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        run: dotnet build windows/OmniFlow.sln
+      - name: Test
+        run: dotnet test windows/tests/OmniFlow.Tests/OmniFlow.Tests.csproj --no-build

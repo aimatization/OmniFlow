@@ -1,0 +1,223 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tags must use semantic versioning, for example v0.3.1." >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp app version
+        run: |
+          plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" Info.plist
+          plutil -replace CFBundleVersion -string "${{ github.run_number }}" Info.plist
+          plutil -replace OmniFlowBuildTag -string "${{ steps.version.outputs.tag }}" Info.plist
+
+      - name: Build release notes from changelog
+        id: release_notes
+        run: |
+          .github/scripts/changelog-section.sh "${{ steps.version.outputs.version }}" > "$RUNNER_TEMP/release-notes.md"
+          {
+            echo "body<<EOF"
+            cat "$RUNNER_TEMP/release-notes.md"
+            echo
+            echo "## Download"
+            echo
+            echo "**[OmniFlow.dmg](https://github.com/nick8cyber/OmniFlow/releases/download/${{ steps.version.outputs.tag }}/OmniFlow.dmg)** — Universal build for all Macs (Apple Silicon + Intel)."
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install build tools
+        run: |
+          if brew tap | grep -qx 'aws/tap'; then
+            brew untap aws/tap
+          fi
+          brew install create-dmg fileicon
+
+      # --- Code signing setup ---
+      # Optional GitHub secrets — present: Developer ID sign + notarize; absent:
+      # ad-hoc sign (works everywhere, first launch needs right-click → Open).
+      #   DEVELOPER_ID_CERTIFICATE_BASE64 — base64-encoded .p12 Developer ID certificate
+      #   DEVELOPER_ID_CERTIFICATE_PASSWORD — password for the .p12
+      #   APPLE_ID — Apple ID email for notarization
+      #   APPLE_TEAM_ID — 10-character Apple Team ID
+      #   APPLE_APP_PASSWORD — app-specific password for notarization
+      - name: Decide signing mode
+        id: signing
+        env:
+          HAS_CERT: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 != '' }}
+        run: |
+          if [[ "$HAS_CERT" != "true" ]]; then
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "CODESIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+          echo "CODESIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+          HAS_NOTARY=${{ secrets.APPLE_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+          echo "notarize=$HAS_NOTARY" >> "$GITHUB_OUTPUT"
+
+      - name: Import Developer ID certificate
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+        run: |
+          CERTIFICATE_PATH="$RUNNER_TEMP/developer_id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 20)"
+
+          # Decode certificate
+          echo "$CERTIFICATE_BASE64" | base64 --decode > "$CERTIFICATE_PATH"
+
+          # Create temporary keychain
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Import certificate and delete .p12 from disk immediately
+          security import "$CERTIFICATE_PATH" \
+            -P "$CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          rm -f "$CERTIFICATE_PATH"
+
+          # Allow codesign to access the keychain without UI prompt
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Add temporary keychain to search list
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          # Extract signing identity
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "Found signing identity: $IDENTITY"
+
+      - name: Store notarization credentials
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials "notarytool-profile" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --keychain "$KEYCHAIN_PATH"
+
+      # --- Build universal ---
+      - name: Build universal
+        run: make ARCH=universal APP_NAME=OmniFlow BUNDLE_ID=com.nick8cyber.omniflow CODESIGN_IDENTITY="$CODESIGN_IDENTITY"
+
+      - name: Create universal DMG
+        run: make dmg ARCH=universal APP_NAME=OmniFlow BUNDLE_ID=com.nick8cyber.omniflow CODESIGN_IDENTITY="$CODESIGN_IDENTITY"
+
+      - name: Sign universal DMG
+        if: steps.signing.outputs.mode == 'developer-id'
+        run: codesign --force --sign "$CODESIGN_IDENTITY" build/OmniFlow.dmg
+
+      - name: Notarize universal DMG
+        if: steps.signing.outputs.notarize == 'true'
+        run: |
+          xcrun notarytool submit build/OmniFlow.dmg \
+            --keychain-profile "notarytool-profile" \
+            --keychain "$KEYCHAIN_PATH" \
+            --wait
+          if [ "${{ steps.signing.outputs.notarize }}" = "true" ]; then
+            xcrun stapler staple build/OmniFlow.dmg
+          fi
+
+      - name: Save universal DMG
+        run: mv build/OmniFlow.dmg OmniFlow.dmg
+
+      # --- Release ---
+      - name: Create Release
+        uses: softprops/action-gh-release@v3.0.4
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: OmniFlow ${{ steps.version.outputs.version }}
+          body: ${{ steps.release_notes.outputs.body }}
+          generate_release_notes: false
+          make_latest: true
+          files: |
+            OmniFlow.dmg
+
+      # --- Cleanup ---
+      - name: Cleanup signing artifacts
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/developer_id.p12"
+          KPATH="${KEYCHAIN_PATH:-$RUNNER_TEMP/signing.keychain-db}"
+          if [ -f "$KPATH" ]; then
+            security delete-keychain "$KPATH"
+          fi
+
+  release-windows:
+    runs-on: windows-latest
+    needs: build-and-release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          case "$VERSION" in
+            ''|*[!0-9.]*) echo "Release tags must use semantic versioning, for example v0.3.1." >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp exe version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re
+          path = 'windows/src/OmniFlow/OmniFlow.csproj'
+          version = '${{ steps.version.outputs.version }}'
+          s = open(path, encoding='utf-8').read()
+          s = re.sub(r'<Version>[^<]+</Version>', '<Version>' + version + '</Version>', s, count=1)
+          open(path, 'w', encoding='utf-8').write(s)
+          PY
+
+      - name: Build single-file exe
+        run: dotnet publish windows/src/OmniFlow/OmniFlow.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o windows/dist
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v3.0.4
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          make_latest: false
+          files: |
+            windows/dist/OmniFlow.exe
